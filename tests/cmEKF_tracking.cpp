@@ -514,6 +514,83 @@ int main() {
         "limit only horizontal aim displacement for extreme speed estimates");
   check(cv::norm(fast.predictedArmorPositionAt(.2)-unbounded)<1e-9,
         "aim lead compensation never feeds back into the Kalman state");
+  {
+    // 预测不得把整车送出场地，约束也不能改写 EKF 后验。
+    VehicleEKF edge;
+    edge.init({370,24.5,530},{300,0,300},0,9,20.9,20.9);
+    const auto before=edge.state();
+    const Vec3d p=edge.nearSideAt(.30);
+    const double scale=1+nominalRadiusCm/std::hypot(p[0],p[2]);
+    check(std::abs(p[0]*scale-400)<1e-6 && std::abs(p[2]*scale-600)<1e-6,
+          "project the predicted center onto the public arena bounds");
+    check((edge.state()-before).norm()==0,"arena projection does not change the posterior");
+    VehicleEKF diagonal;
+    diagonal.init({0,24.5,300},{450,0,450},0,8,20.9,20.9);
+    const auto d=diagonal.nearSideAt(.2);
+    const double factor=1+nominalRadiusCm/std::hypot(d[0],d[2]);
+    check(std::hypot(factor*d[0],factor*d[2]-300)<=100.00001,
+          "constrain resultant speed, not each component separately");
+  }
+  {
+    // 首帧相机转过 90° 时，场地的前后、左右不能继续当成图像的 z、x。
+    auto saved = gReferenceCameraOrientation;
+    gReferenceCameraOrientation = Eigen::AngleAxisd(std::numbers::pi / 2, Eigen::Vector3d::UnitZ());
+    VehicleEKF rotated;
+    rotated.init({300,24.5,370},{0,0,300},0,7,20.9,20.9);
+    const Vec3d p=rotated.nearSideAt(.20);
+    const double scale=1+nominalRadiusCm/std::hypot(p[0],p[2]);
+    check(std::abs(p[0]*scale-300)<1e-6 && std::abs(p[2]*scale-400)<1e-6,
+          "apply arena limits in world axes for a rotated initial camera");
+    gReferenceCameraOrientation = saved;
+    VehicleEKF retreat;
+    retreat.init({20,24.5,250},{0,0,-400},0,-5,20.9,20.9);
+    const Vec3d q=retreat.nearSideAt(.20);
+    check(std::abs(q[2]*(1+nominalRadiusCm/std::hypot(q[0],q[2]))-200)<1e-6,
+          "bound forward range during a rapid approach");
+  }
+  {
+    TalosIpc::RuntimeState feedback{};
+    auto allowed = [&](double horizon, double speed) {
+      return ArmorMpc::heatAvailable(horizon, speed, 0.0, feedback);
+    };
+    check(allowed(.35,300), "missing thermal feedback preserves the original eligibility checks");
+    feedback.launcher_enabled=1;
+    feedback.heat_limit=240;
+    feedback.current_heat=190;
+    check(allowed(.14,350) && !allowed(.33,350),
+          "reserve thermal capacity for a shorter prediction when moving fast");
+    check(allowed(.33,0),"a stationary chassis needs no motion reserve");
+    feedback.current_heat=0;
+    check(allowed(.33,350),"long extrapolation remains possible with spare capacity");
+    check(!ArmorMpc::heatAvailable(.15,300,7.0,feedback) &&
+          ArmorMpc::heatAvailable(.15,300,1.0,feedback),
+          "hold a large cross-frame discrepancy even with spare heat");
+    feedback.current_heat=230;
+    check(!allowed(.14,350),"reject a shot exactly at the simulated heat ceiling");
+    feedback.current_heat=std::numeric_limits<float>::quiet_NaN();
+    check(!allowed(.14,350),"reject non-finite launcher telemetry");
+    feedback.current_heat=235;
+    check(!allowed(.14,350),"the reserve never overrides launcher heat limits");
+  }
+  {
+    VehicleEKF hist;
+    hist.init({-20,24.5,320},{100,0,0},3.0,8,20.9,20.9);
+    check(hist.forecastDrift(.18)==0,"a new track has no stale prediction history");
+    for(int i=1; i<=60; ++i) {
+      const double t=i*.004;
+      hist.predict(.004);
+      hist.update(plate(-20+100*t,320,3.0+8*t),0);
+    }
+    check(std::abs(hist.forecastDrift(.18))<1e-4,
+          "aligned forecasts cancel constant translation and rotation across phase wrap");
+    hist.predict(.004);
+    hist.update(plate(-20+100*.244+3,320,3.0+8*.244),0);
+    check(std::abs(hist.forecastDrift(.18))>0.1,"a new lateral residual changes the forecast");
+    hist.predict(.05);
+    check(hist.forecastDrift(.18)==0,"do not compare forecasts across a long observation gap");
+    hist.init({10,24.5,420},{0,0,0},0,0,20.9,20.9);
+    check(hist.forecastDrift(.18)==0,"reinitialization clears the previous vehicle history");
+  }
   VehicleEKF slow, translating;
   slow.init({0,24.5,300},{25,0,0},0,8,20.9,20.9);
   translating.init({0,24.5,300},{300,0,0},0,8,20.9,20.9);

@@ -40,6 +40,12 @@ constexpr double maneuverJerkPsd = 2.0e6;  // 横向新息持续同向时，车�
 constexpr double spinJerkPsd = 500.0;  // 单板朝向和整车相位的角加速度变化率的噪声功率谱密度（rad²/s⁵）
 constexpr double heightJerkPsd = 3500.0;  // 车心高度方向的加加速度噪声功率谱密度（cm²/s⁵）
 
+// Task.md 公开的场地和底盘约束，单位为 cm、s。只用于预测整车的可达位置。
+constexpr double chassisSpeedLimit = 500.0;  // 底盘合速度上限（cm/s）
+constexpr double chassisAccelLimit = 981.0;  // 底盘合加速度上限（cm/s²）
+constexpr double arenaNear = 200.0, arenaFar = 600.0;  // 世界系前向边界（cm）
+constexpr double arenaHalfWidth = 400.0;  // 世界系横向半宽（cm）
+
 // 2. 观测、锁板与丢失恢复
 constexpr double azimuthStdRad = 0.00085;  // 正视时板心方位角的量测标准差（rad）
 constexpr double elevationStdRad = 0.00095;  // 正视时板心俯仰角的量测标准差（rad）
@@ -80,6 +86,17 @@ constexpr double framePeriodS = 1.0 / 250.0;  // 250 Hz 下的标称帧周期（
 constexpr double launchDelayS = 0.030;  // 仿真器接收发射请求到弹丸出膛的等待时间（s）
 constexpr double gimbalResponseS = 0.003;  // 云台执行指令的附加响应延迟（s），只用于连续跟随
 constexpr double initialLinkDelayS = 0.009;  // 图像到发射请求的初始链路延迟（s），由出膛回执在线校准
+
+// 旋转平移叠加时，预测越远越容易错过板面。把一部分热量留给更短的预测窗口。
+constexpr double reserveStartS = 0.18;  // 预测时长开始影响预留热量的下限（s）
+constexpr double reserveFullS = 0.32;   // 预测时长风险饱和点（s）
+constexpr double maxHeatReserve = 0.50; // 最多保留热量池的一半，仍允许远处目标持续参与
+constexpr int forecastHistoryFrames = 4;         // 跨多少次状态推进比较同一到达时刻的预测
+constexpr double forecastHistoryTimeoutS = 0.03;  // 超过此时间不使用历史预测（s）
+constexpr double forecastDriftWeight = 0.35; // 热量预留中预测分歧的权重，其余分配给预测时长
+constexpr double movingSpeedStart = 35.0;   // 开始考虑整车平移的速度（cm/s）
+constexpr double movingSpeedFull = 90.0;    // 按完全平移计算的速度（cm/s）
+constexpr double shotHeat = 10.0;       // 仿真器每次发射消耗的热量
 
 // 4. 车体几何、初始标准差与弹道常数
 constexpr double meanPlateDropCm = 23.8;  // 仿真相机光心到两组板心平均高度的竖直落差（cm）
@@ -561,12 +578,10 @@ public:
     x_(4) = velocity[1];
     x_(5) = velocity[2];
     meanVelocity_ = Eigen::Vector2d(velocity[0], velocity[2]);
-    recentVelocity_ = meanVelocity_;
-    velocityLag_ = 0.0;
     trend_ = {};
+    history_ = {};
+    nextHistory_ = 0;
     motionAge_ = 0.0;
-    meanOmega_ = yawRate;
-    meanAlpha_ = 0.0;
     lateralBias_ = 0.0;
     residualSum_ = 0.0;
     residualCount_ = 0;
@@ -603,22 +618,19 @@ public:
     if (!initialized_ || !(dt > 0.0)) {
       return;
     }
+    // 环形队列按时间推进一次，同一帧多块装甲板不会重复入队。
+    history_[nextHistory_] = {x_, motionAge_, 1.0 - stationaryConfidence(), residualCount_ > 0};
+    nextHistory_ = (nextHistory_ + 1) % history_.size();
     // 每个图像周期只计一次速度，避免同帧多块装甲板重复加权。
     const Eigen::Vector2d velocity(x_(3), x_(5));
     const double blend = -std::expm1(-dt / 0.080);
     meanVelocity_ += blend * (velocity - meanVelocity_);
-    // 同步递推速度样本的平均年龄，非等间隔下仍能估计速度斜率。
-    const double recent = -std::expm1(-dt / 0.040);
-    recentVelocity_ += recent * (velocity - recentVelocity_);
-    velocityLag_ = dt + (1.0 - recent) * velocityLag_;
     if (residualCount_) trend_.observe(motionAge_, x_(6));
     // 每帧只纳入一次后验值。双板先取平均，漏检时让机动证据自然衰减。
     const double residual = residualCount_ ? residualSum_ / residualCount_ : 0.0;
     lateralBias_ += -std::expm1(-dt / 0.032) * (residual - lateralBias_);
     residualSum_ = 0.0;
     residualCount_ = 0;
-    meanOmega_ += blend * (x_(7) - meanOmega_);
-    meanAlpha_ += blend * (x_(12) - meanAlpha_);
     motionAge_ += dt;
     const Mat14 F = transitionJacobian(dt);
     x_ = F * x_;
@@ -703,12 +715,24 @@ public:
   // 融合连续相位拟合与角加速度外推，预测开火窗口使用的基准相位，不改写 EKF 状态。
   double aimPhaseAt(double aheadSeconds) const {
     const double dt = clampAhead(aheadSeconds);
-    const double changing = std::clamp((std::abs(meanAlpha_) - 1.5) / 4.0, 0.0, 1.0);
-    const double mature = std::clamp((motionAge_ - 0.08) / 0.12, 0.0, 1.0);
-    const double omega = std::lerp(x_(7), meanOmega_, mature * (1.0 - changing));
-    const double alpha = changing * 0.80 * meanAlpha_;
-    const double advance = dt * omega + alpha * 0.75 * (dt + 0.75 * std::expm1(-dt/0.75));
+    // 匀速时交给长窗拟合；变速时保留当前角加速度，避免两次低通带来的滞后。
+    const double advance = dt * (x_(7) + 0.5 * dt * x_(12));
     return wrapAngleToPi(x_(6) + trend_.advance(dt, x_(7), advance));
+  }
+
+  // 两次外推对齐到同一时刻，再沿视线切向叠加车心位移差和相位引起的板心位移差（cm）。
+  double forecastDrift(double ahead) const {
+    const auto &prev = history_[nextHistory_];
+    const double lag = motionAge_ - prev.time;
+    if (!prev.valid || lag <= 0.0 || lag > forecastHistoryTimeoutS) return 0.0;
+    const auto p = projectCenter(x_, ahead, 1.0 - stationaryConfidence(), x_(1));
+    const auto q = projectCenter(prev.state, ahead + lag, prev.weight, prev.state(1));
+    const double lateral = (p.x() * q.z() - p.z() * q.x()) /
+                           std::max(1.0, std::hypot(p.x(), p.z()));
+    const auto phase = [](const Vec14 &x, double h) { return x(6) + h * (x(7) + 0.5 * h * x(12)); };
+    // 比较短窗动态预测。相邻装甲板相差 90°，换板本身不算预测跳变。
+    const double change = wrapAngleToHalfPi(phase(x_, ahead) - phase(prev.state, ahead + lag));
+    return std::abs(lateral + nominalRadiusCm * std::sin(change));
   }
 
   // 预测到达时刻的板面朝向，并按相位不确定度收窄允许开火的角度窗口。
@@ -736,7 +760,8 @@ private:
   // 将平滑后的车心水平速率映射为 0～1 的平移权重，抑制原地旋转时的虚假位移。
   // 此权重只参与瞄准预测和噪声调节，时间更新仍保留完整运动状态。
   double motionWeight() const {
-    const double u = std::clamp((meanVelocity_.norm() - 35.0) / 55.0, 0.0, 1.0);
+    const double u = std::clamp((meanVelocity_.norm() - movingSpeedStart) /
+                                (movingSpeedFull - movingSpeedStart), 0.0, 1.0);
     return u * u * (3.0 - 2.0 * u);
   }
 
@@ -746,25 +771,32 @@ private:
     return mature * (1.0 - motionWeight());
   }
 
-  // 构造瞄准专用的未来状态，用近期速度斜率修正加速度，抑制静止车心的虚假位移。
+  // 只在外推时投影到速度圆盘和场地边界，观测关联仍沿用未裁剪的 EKF 先验。
   Vec14 aimStateAt(double aheadSeconds) const {
     const double dt = clampAhead(aheadSeconds);
-    Vec14 state = x_;
-    // 速度变化比加速度后验更早反映急刹和换向。只修正外推，不向 EKF 重复注入观测。
-    if (velocityLag_ > 0.02 && dt > 0) {
-      const double confidence = std::clamp((motionAge_ - 0.08) / 0.08, 0.0, 1.0);
-      for (int i = 0; i < 2; ++i) {
-        const double slope = (x_(3 + 2*i) - recentVelocity_(i)) / velocityLag_;
-        state(10+i) = std::lerp(x_(10+i), std::clamp(slope, -maxAccelCmS2, maxAccelCmS2),
-                                0.70 * confidence);
-      }
-    }
-    Vec14 future = transition(state, dt);
-    const double weight = 1.0 - stationaryConfidence();
-    for (int axis : {0, 2}) {
-      future(axis) = x_(axis) + weight * (future(axis) - x_(axis));
-    }
+    Vec14 future = transition(x_, dt);
+    if (dt == 0) return future;
+    future.head<3>() = projectCenter(x_, dt, 1.0 - stationaryConfidence(), future(1));
     return future;
+  }
+
+  // 当前后验和历史后验使用相同的速度及场地约束，按各自的时间差外推。
+  static Eigen::Vector3d projectCenter(const Vec14 &state, double dt, double weight, double height) {
+    const auto bounded = [](Eigen::Vector2d value, double limit) {
+      const double speed = value.norm();
+      if (speed > limit) value *= limit / speed;
+      return value;
+    };
+    const Eigen::Vector2d v = bounded({state(3), state(5)}, chassisSpeedLimit);
+    const Eigen::Vector2d a = bounded({state(10), state(11)}, chassisAccelLimit);
+    const Eigen::Vector2d end = bounded(v + dt * a, chassisSpeedLimit);
+    // 梯形积分保留转弯方向，避免简单截断位移后仍沿旧速度冲出边界。
+    const Eigen::Vector2d delta = 0.5 * dt * weight * (v + end);
+    const Eigen::Vector3d point(state(0) + delta.x(), height, state(2) + delta.y());
+    Eigen::Vector3d world = gReferenceCameraOrientation * opticalToFlu(point);
+    world.x() = std::clamp(world.x(), arenaNear, arenaFar);
+    world.y() = std::clamp(world.y(), -arenaHalfWidth, arenaHalfWidth);
+    return fluToOptical(gReferenceCameraOrientation.inverse() * world);
   }
 
   // 将非正预测时间视为当前时刻，避免向过去外推。
@@ -904,14 +936,18 @@ private:
     x_(13) = std::clamp(x_(13), -100.0, 100.0);
   }
 
+  // 一帧后验的快照。仅比较真正接纳过观测的历史帧。
+  struct Forecast {
+    Vec14 state = Vec14::Zero();
+    double time = 0, weight = 0;
+    bool valid = false;
+  };
+  std::array<Forecast, forecastHistoryFrames> history_{};
+  size_t nextHistory_ = 0;
   double lateralBias_ = 0.0;
   double residualSum_ = 0.0;
   int residualCount_ = 0;
-  double meanOmega_ = 0.0;
-  double meanAlpha_ = 0.0;
   PhaseTrend trend_;
-  Eigen::Vector2d recentVelocity_ = Eigen::Vector2d::Zero();
-  double velocityLag_ = 0.0;
   Eigen::Vector2d meanVelocity_ = Eigen::Vector2d::Zero();
   double motionAge_ = 0.0;
   Vec14 x_ = Vec14::Zero();
@@ -1513,9 +1549,29 @@ public:
 // 结合目标预测、弹道解算和双轴 MPC，生成绝对角指令与开火建议。
 class ArmorMpc {
 public:
+  // 加速度估计偏差引起的位移误差与时间平方成正比。运动越明显、预测越远，
+  // 留给后续机会的热量越多。没有运行状态时保留原有判定，不影响跟踪输出。
+  static bool heatAvailable(double horizon, double speed, double drift,
+                            const TalosIpc::RuntimeState &runtime) {
+    if (!runtime.launcher_enabled || runtime.heat_limit == 0.0f) return true;
+    if (!std::isfinite(horizon) || !std::isfinite(speed) || !std::isfinite(drift) ||
+        !std::isfinite(runtime.current_heat) || !std::isfinite(runtime.heat_limit)) return false;
+    const double risk = std::clamp((horizon * horizon - reserveStartS * reserveStartS) /
+        (reserveFullS * reserveFullS - reserveStartS * reserveStartS), 0.0, 1.0);
+    const double moving = std::clamp((speed - movingSpeedStart) /
+                                     (movingSpeedFull - movingSpeedStart), 0.0, 1.0);
+    // 预测分歧用半个板宽归一化，超过半宽且车心正在移动时暂缓一帧。
+    const double unstable = std::clamp(drift / halfPlateWidthCm, 0.0, 1.0);
+    const double reserve = maxHeatReserve * std::lerp(risk, unstable, forecastDriftWeight) *
+                           moving * runtime.heat_limit;
+    if (moving > 0.5 && drift > halfPlateWidthCm) return false;
+    return runtime.current_heat + shotHeat + reserve < runtime.heat_limit;
+  }
+
   // 计算本帧瞄准点和参考角速度，限制云台指令变化，再检查开火条件。
   MpcControl plan(const TargetEstimator &target, double targetAgeS,
-                  double frameTimestamp, bool freshObservation) {
+                  double frameTimestamp, bool freshObservation,
+                  const TalosIpc::RuntimeState &runtime = {}) {
     MpcControl command;
     if (!target.initialized() || !(targetAgeS >= 0.0) ||
         targetAgeS > trackTimeoutS) {
@@ -1653,6 +1709,10 @@ public:
     double window = maxFacingDeg * degToRad;
     if (target.isVehicleMode()) {
       arrival = arrivalAtLaunch(target, launchAhead, flightTimeNow);
+      if (!std::isfinite(arrival)) return command;
+      const auto &state = target.vehicle().state();
+      const double drift = target.vehicle().forecastDrift(arrival);
+      if (!heatAvailable(arrival, std::hypot(state(3), state(5)), drift, runtime)) return command;
       // 收紧窗口的前沿，避开一进入相位窗口就发射造成的系统性偏早。
       window = std::atan2(halfPlateWidthCm * 0.42, nominalRadiusCm);
     }
@@ -2420,7 +2480,7 @@ int RunCmEkfSim() {
     MpcControl control;
     if (target.initialized()) {
       const double age = std::max(0.0, frameTimestamp - target.lastTimestamp());
-      control = mpc.plan(target, age + delay.estimate, frameTimestamp, target.updatedThisFrame());
+      control = mpc.plan(target, age + delay.estimate, frameTimestamp, target.updatedThisFrame(), runtime);
     }
     TalosIpc::GimbalCmd cmd{};
     if (!setAbsoluteCommand(control, cmd)) cmd = {};
